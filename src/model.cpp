@@ -129,6 +129,7 @@ Model::Model(const std::string& model_dir, bool quantize, int n_threads)
     scores_.resize(c.max_position_embeddings);
     int max_cols = std::max({c.hidden_size, c.intermediate_size, q_dim});
     x_q8_.resize(max_cols / QK);
+    rope_cs_.resize(c.head_dim);
 
     // In quant mode every projection is now owned Q4; the only remaining use of
     // the mmap is token-embedding lookup. Copy those rows to the heap and
@@ -143,8 +144,16 @@ Model::Model(const std::string& model_dir, bool quantize, int n_threads)
 }
 
 void Model::matmul(float* dst, const QWeight& w, const float* x, const float* bias) {
+    quantize_input(x, w.cols);
+    matmul_quantized(dst, w, x, bias);
+}
+
+void Model::quantize_input(const float* x, int cols) {
+    if (quantize_) quantize_q8_0(x_q8_.data(), x, cols);
+}
+
+void Model::matmul_quantized(float* dst, const QWeight& w, const float* x, const float* bias) {
     if (quantize_) {
-        quantize_q8_0(x_q8_.data(), x, w.cols);
         const BlockQ8_0* xq = x_q8_.data();
         pool_->parallel_for(w.rows, [&](int r0, int r1) {
             const int nb = w.cols / QK;
@@ -179,20 +188,23 @@ void Model::forward(int token, KVCache& kv, float* logits) {
 
     bf16_row_to_f32(x_.data(), embed_ + static_cast<int64_t>(token) * c.hidden_size, c.hidden_size);
 
+    rope_table(rope_cs_.data(), hd, pos, c.rope_theta);  // same for every layer/head
+
     for (int l = 0; l < c.n_layers; ++l) {
         const LayerWeights& w = layers_[l];
 
         // --- attention block ---
         rmsnorm(xb_.data(), x_.data(), w.input_norm.data(), c.hidden_size, c.rms_norm_eps);
-        matmul(q_.data(), w.wq, xb_.data(), c.qkv_bias ? w.q_bias.data() : nullptr);
+        quantize_input(xb_.data(), c.hidden_size);  // shared by Q, K, V
+        matmul_quantized(q_.data(), w.wq, xb_.data(), c.qkv_bias ? w.q_bias.data() : nullptr);
         // K and V go straight into their cache slot for this position.
         float* k_slot = kv.k_at(l, pos);
         float* v_slot = kv.v_at(l, pos);
-        matmul(k_slot, w.wk, xb_.data(), c.qkv_bias ? w.k_bias.data() : nullptr);
-        matmul(v_slot, w.wv, xb_.data(), c.qkv_bias ? w.v_bias.data() : nullptr);
+        matmul_quantized(k_slot, w.wk, xb_.data(), c.qkv_bias ? w.k_bias.data() : nullptr);
+        matmul_quantized(v_slot, w.wv, xb_.data(), c.qkv_bias ? w.v_bias.data() : nullptr);
 
-        for (int h = 0; h < c.n_heads; ++h) rope(q_.data() + h * hd, hd, pos, c.rope_theta);
-        for (int h = 0; h < c.n_kv_heads; ++h) rope(k_slot + h * hd, hd, pos, c.rope_theta);
+        for (int h = 0; h < c.n_heads; ++h) rope_apply(q_.data() + h * hd, hd, rope_cs_.data());
+        for (int h = 0; h < c.n_kv_heads; ++h) rope_apply(k_slot + h * hd, hd, rope_cs_.data());
 
         for (int h = 0; h < c.n_heads; ++h) {
             const float* qh = q_.data() + h * hd;
@@ -218,8 +230,9 @@ void Model::forward(int token, KVCache& kv, float* logits) {
 
         // --- MLP block ---
         rmsnorm(xb_.data(), x_.data(), w.post_attn_norm.data(), c.hidden_size, c.rms_norm_eps);
-        matmul(gate_.data(), w.w_gate, xb_.data(), nullptr);
-        matmul(up_.data(), w.w_up, xb_.data(), nullptr);
+        quantize_input(xb_.data(), c.hidden_size);  // shared by gate and up
+        matmul_quantized(gate_.data(), w.w_gate, xb_.data(), nullptr);
+        matmul_quantized(up_.data(), w.w_up, xb_.data(), nullptr);
         silu_mul(gate_.data(), up_.data(), c.intermediate_size);
         matmul(xb_.data(), w.w_down, gate_.data(), nullptr);
         for (int i = 0; i < c.hidden_size; ++i) x_[i] += xb_[i];

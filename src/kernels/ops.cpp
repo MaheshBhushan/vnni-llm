@@ -2,6 +2,7 @@
 #include "../tensor.h"
 
 #include <cmath>
+#include <vector>
 
 namespace mk {
 
@@ -33,16 +34,30 @@ void silu_mul(float* gate, const float* up, int n) {
     }
 }
 
-void rope(float* head, int head_dim, int pos, float theta_base) {
+void rope_table(float* cs, int head_dim, int pos, float theta_base) {
     int half = head_dim / 2;
     for (int i = 0; i < half; ++i) {
         float freq = std::pow(theta_base, -2.f * i / head_dim);
         float angle = pos * freq;
-        float c = std::cos(angle), s = std::sin(angle);
+        cs[i] = std::cos(angle);
+        cs[half + i] = std::sin(angle);
+    }
+}
+
+void rope_apply(float* head, int head_dim, const float* cs) {
+    int half = head_dim / 2;
+    for (int i = 0; i < half; ++i) {
+        float c = cs[i], s = cs[half + i];
         float a = head[i], b = head[i + half];
         head[i] = a * c - b * s;
         head[i + half] = a * s + b * c;
     }
+}
+
+void rope(float* head, int head_dim, int pos, float theta_base) {
+    std::vector<float> cs(head_dim);
+    rope_table(cs.data(), head_dim, pos, theta_base);
+    rope_apply(head, head_dim, cs.data());
 }
 
 void bf16_row_to_f32(float* dst, const uint16_t* src, int n) {

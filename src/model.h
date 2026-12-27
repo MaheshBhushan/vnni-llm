@@ -66,6 +66,11 @@ private:
     // dst[0..w.rows) = w @ x (+bias). Threaded; dispatches on storage mode.
     // In Q4 mode x is quantized into x_q8_ first (caller passes x length = w.cols).
     void matmul(float* dst, const QWeight& w, const float* x, const float* bias);
+    // Same, split so several projections of one input share a single
+    // quantization: quantize_input(x, cols) once, then matmul_quantized(...)
+    // for each (x must be unchanged in BF16 mode, where it is read directly).
+    void quantize_input(const float* x, int cols);
+    void matmul_quantized(float* dst, const QWeight& w, const float* x, const float* bias);
     QWeight load_qweight(const std::string& name, int rows, int cols);
 
     ModelConfig cfg_;
@@ -80,6 +85,7 @@ private:
 
     // scratch buffers reused across tokens
     std::vector<float> x_, xb_, q_, k_, v_, attn_out_, gate_, up_, scores_;
+    std::vector<float> rope_cs_;    // cos|sin for the current position
     std::vector<BlockQ8_0> x_q8_;   // quantized activation scratch (max cols)
 };
 
